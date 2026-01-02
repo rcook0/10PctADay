@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+tad_backtest_v3_twoclock.py
+
+Two-clock implementation:
+- Execution clock: M1 OHLC (or ticks later)
+- Signal clock: resampled TF (M15 or H1) derived from M1
+
+Bands:
+- Price Bollinger Bands computed on execution clock (M1) using equivalent window:
+    N_exec = band_len_native * minutes(signal_tf)
+  Example: signal_tf=M15, band_len_native=20 => N_exec=300 M1 bars
+
+Signals:
+- RSI (Wilder) on signal TF, MA on RSI; entry armed on signal close when RSI crosses its MA.
+- Basket opens on next available M1 bar after arming (no wait for next signal candle).
+
+Execution:
+- Layering and exits evaluated each M1 bar.
+- touch_mode:
+    - close_cross: use close crossing only
+    - wick_touch: use high/low touch (intrabar approximation)
+
+Outputs:
+- Console summary
+- Optional exports can be added; trade ledger includes entry band half-width (R0) and r_mult.
+
+"""
+from __future__ import annotations
+import argparse
+from dataclasses import dataclass, field
+from typing import List, Dict, Tuple
+import numpy as np
+import pandas as pd
+
+def load_mt_tsv(path: str) -> pd.DataFrame:
+    df = pd.read_csv(path, sep="\\t", engine="python")
+    df.columns = [c.strip().strip("<>").lower() for c in df.columns]
+    dt = pd.to_datetime(df["date"].astype(str) + " " + df["time"].astype(str), errors="coerce")
+    df.insert(0, "datetime", dt)
+    df = df.set_index("datetime").sort_index()
+    for c in ("open","high","low","close"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df[["open","high","low","close"]].dropna()
+
+def rma(x: np.ndarray, length: int) -> np.ndarray:
+    alpha = 1.0 / float(length)
+    out = np.empty_like(x, dtype=float)
+    out[:] = np.nan
+    prev = np.nan
+    for i, v in enumerate(x):
+        if np.isnan(v):
+            out[i] = np.nan
+            continue
+        if np.isnan(prev):
+            prev = v
+        else:
+            prev = prev + alpha * (v - prev)
+        out[i] = prev
+    return out
+
+def rsi_wilder(src: np.ndarray, length: int) -> np.ndarray:
+    chg = np.diff(src, prepend=np.nan)
+    up = np.where(chg > 0, chg, 0.0)
+    dn = np.where(chg < 0, -chg, 0.0)
+    au = rma(up, length)
+    ad = rma(dn, length)
+    rs = au / (ad + 1e-12)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+def sma(x: np.ndarray, n: int) -> np.ndarray:
+    return pd.Series(x).rolling(n).mean().to_numpy()
+
+def ema(x: np.ndarray, n: int) -> np.ndarray:
+    alpha = 2.0 / (n + 1.0)
+    out = np.empty_like(x, dtype=float)
+    out[:] = np.nan
+    prev = np.nan
+    for i, v in enumerate(x):
+        if np.isnan(v):
+            out[i] = np.nan
+            continue
+        if np.isnan(prev):
+            prev = v
+        else:
+            prev = prev + alpha * (v - prev)
+        out[i] = prev
+    return out
+
+def stdev(x: np.ndarray, n: int) -> np.ndarray:
+    return pd.Series(x).rolling(n).std(ddof=0).to_numpy()
+
+def resample_ohlc(df: pd.DataFrame, tf: str) -> pd.DataFrame:
+    rule = {"M15":"15min","H1":"60min"}[tf]
+    o = df["open"].resample(rule).first()
+    h = df["high"].resample(rule).max()
+    l = df["low"].resample(rule).min()
+    c = df["close"].resample(rule).last()
+    out = pd.concat([o,h,l,c], axis=1)
+    out.columns = ["open","high","low","close"]
+    return out.dropna()
+
+@dataclass
+class Params:
+    signal_tf: str = "M15"
+    rsi_len: int = 14
+    rsi_ma_len: int = 9
+    rsi_ma_type: str = "sma"
+    rsi_src: str = "close"
+
+    band_len_native: int = 20
+    bb_mult: float = 2.0
+    touch_mode: str = "wick_touch"
+
+    layer_steps_points: List[float] = field(default_factory=lambda: [1.0, 1.5, 1.5, 1.5, 2.0, 2.5])
+    layer_lots: List[float] = field(default_factory=lambda: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+    max_layers: int = 6
+
+def minutes(tf: str) -> int:
+    return {"M15": 15, "H1": 60}[tf]
+
+def compute_exec_bbands(df_exec: pd.DataFrame, p: Params) -> Tuple[np.ndarray,np.ndarray,np.ndarray]:
+    N = int(p.band_len_native * minutes(p.signal_tf))  # exec is M1
+    c = df_exec["close"].to_numpy(float)
+    mid = sma(c, N)
+    sd = stdev(c, N)
+    upper = mid + p.bb_mult * sd
+    lower = mid - p.bb_mult * sd
+    return mid, upper, lower
+
+def compute_signal_events(df_sig: pd.DataFrame, p: Params) -> pd.Series:
+    o = df_sig["open"].to_numpy(float)
+    h = df_sig["high"].to_numpy(float)
+    l = df_sig["low"].to_numpy(float)
+    c = df_sig["close"].to_numpy(float)
+    src = c if p.rsi_src == "close" else (o+h+l+c)/4.0
+    r = rsi_wilder(src, p.rsi_len)
+    ma = ema(r, p.rsi_ma_len) if p.rsi_ma_type == "ema" else sma(r, p.rsi_ma_len)
+    state = np.where(r > ma, 1, np.where(r < ma, -1, 0))
+    prev = np.roll(state, 1); prev[0] = 0
+    cross_up = (prev == -1) & (state == 1)
+    cross_dn = (prev == 1) & (state == -1)
+    ev = np.zeros(len(df_sig), dtype=int)
+    ev[cross_up] = 1
+    ev[cross_dn] = -1
+    return pd.Series(ev, index=df_sig.index, name="signal_event")
+
+def simulate(df_exec: pd.DataFrame, p: Params, symbol: str) -> Dict[str, object]:
+    df_sig = resample_ohlc(df_exec, p.signal_tf)
+    ev_sig = compute_signal_events(df_sig, p)
+
+    mid, upper, lower = compute_exec_bbands(df_exec, p)
+
+    idx = df_exec.index
+    o = df_exec["open"].to_numpy(float)
+    h = df_exec["high"].to_numpy(float)
+    l = df_exec["low"].to_numpy(float)
+    c = df_exec["close"].to_numpy(float)
+
+    # Carry forward last non-zero event; only arm when event occurs; keep direction until opened.
+    ev_ff = ev_sig.reindex(idx, method="ffill").fillna(0).to_numpy(int)
+
+    max_layers = min(p.max_layers, len(p.layer_lots))
+    lot = np.zeros(max_layers, dtype=float)
+    ent = np.zeros(max_layers, dtype=float)
+    msk = np.zeros(max_layers, dtype=bool)
+
+    armed = 0
+    direction = 0
+    layers = 0
+    last_layer_px = np.nan
+
+    closed_pnl = 0.0
+    eq = np.zeros(len(c), dtype=float)
+    peak = 0.0
+    max_dd = 0.0
+
+    trades = []
+    open_time = None
+    entry_px = None
+    entry_R0 = None
+
+    def open_pnl(px: float) -> float:
+        if not msk.any():
+            return 0.0
+        return float((((px - ent[msk]) * direction) * lot[msk]).sum())
+
+    def exit_check(i: int) -> Tuple[bool, str, float]:
+        if np.isnan(upper[i]) or np.isnan(lower[i]):
+            return False, "", np.nan
+        if p.touch_mode == "close_cross":
+            hi = lo = c[i]
+        else:
+            hi, lo = h[i], l[i]
+
+        if direction == 1:
+            if hi >= upper[i]:
+                return True, "tp_bb", float(upper[i])
+            if lo <= lower[i]:
+                return True, "sl_bb", float(lower[i])
+        else:
+            if lo <= lower[i]:
+                return True, "tp_bb", float(lower[i])
+            if hi >= upper[i]:
+                return True, "sl_bb", float(upper[i])
+        return False, "", np.nan
+
+    for i in range(1, len(c)):
+        # Update armed only when a NEW event appears (difference from 0)
+        if ev_ff[i] != 0 and ev_ff[i] != ev_ff[i-1]:
+            armed = ev_ff[i]
+
+        if direction == 0 and armed != 0:
+            direction = armed
+            armed = 0
+            layers = 1
+            msk[:] = False
+            msk[0] = True
+            lot[0] = p.layer_lots[0]
+            ent[0] = c[i]
+            last_layer_px = c[i]
+            open_time = idx[i]
+            entry_px = c[i]
+            entry_R0 = float(upper[i] - mid[i]) if (not np.isnan(upper[i]) and not np.isnan(mid[i])) else np.nan
+
+        if direction != 0:
+            # Layering by adverse extreme vs last layer price
+            if layers < max_layers:
+                step = p.layer_steps_points[min(layers-1, len(p.layer_steps_points)-1)]
+                adverse_price = (l[i] - last_layer_px) if direction == 1 else (h[i] - last_layer_px)
+                adverse = adverse_price * direction
+                if adverse < -step:
+                    j = layers
+                    msk[j] = True
+                    lot[j] = p.layer_lots[j]
+                    ent[j] = c[i]
+                    last_layer_px = c[i]
+                    layers += 1
+
+            exit_now, reason, fill_px = exit_check(i)
+            if exit_now:
+                pnl = open_pnl(fill_px)
+                closed_pnl += pnl
+                r_mult = pnl / (entry_R0 * lot[0]) if (entry_R0 and entry_R0 > 0 and lot[0] > 0) else np.nan
+                trades.append({
+                    "symbol": symbol,
+                    "open_time": open_time,
+                    "close_time": idx[i],
+                    "direction": direction,
+                    "layers": layers,
+                    "entry_price": float(entry_px),
+                    "exit_price": float(fill_px),
+                    "entry_R0": float(entry_R0) if entry_R0==entry_R0 else np.nan,
+                    "pnl_points": float(pnl),
+                    "r_mult": float(r_mult) if r_mult==r_mult else np.nan,
+                    "reason": reason,
+                })
+                direction = 0
+                layers = 0
+                msk[:] = False
+                open_time = None
+                entry_px = None
+                entry_R0 = None
+
+        eq[i] = closed_pnl + open_pnl(c[i])
+        peak = max(peak, eq[i])
+        max_dd = max(max_dd, peak - eq[i])
+
+    tdf = pd.DataFrame(trades)
+    win_rate = float((tdf["pnl_points"] > 0).mean()) if len(tdf) else np.nan
+    stats = {
+        "symbol": symbol,
+        "signal_tf": p.signal_tf,
+        "bb_mult": p.bb_mult,
+        "touch_mode": p.touch_mode,
+        "trades": float(len(tdf)),
+        "closed_pnl_points": float(closed_pnl),
+        "max_dd_points": float(max_dd),
+        "win_rate": win_rate,
+        "avg_r_mult": float(tdf["r_mult"].mean()) if len(tdf) else np.nan,
+    }
+    return {"stats": stats, "trades": tdf, "equity": pd.Series(eq, index=idx, name=f"{symbol}_eq")}
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--csv", required=True)
+    ap.add_argument("--symbol", default="SYMBOL")
+    ap.add_argument("--signal_tf", default="M15", choices=["M15","H1"])
+    ap.add_argument("--bb_mult", type=float, default=2.0)
+    ap.add_argument("--touch_mode", default="wick_touch", choices=["wick_touch","close_cross"])
+    args = ap.parse_args()
+
+    df_exec = load_mt_tsv(args.csv)
+    p = Params(signal_tf=args.signal_tf, bb_mult=args.bb_mult, touch_mode=args.touch_mode)
+    out = simulate(df_exec, p, args.symbol)
+    print(pd.DataFrame([out["stats"]]).to_string(index=False))
+
+if __name__ == "__main__":
+    main()
